@@ -131,8 +131,8 @@ wheels = [
 ]
 
 [[package]]
-name = "mesh-python"
-version = "0.1.0"
+name = "lange-mesh"
+version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "psutil" },
@@ -149,7 +149,7 @@ fastapi = [
 [package.dev-dependencies]
 dev = [
     { name = "httpx2" },
-    { name = "mesh-python", extra = ["fastapi"] },
+    { name = "lange-mesh", extra = ["fastapi"] },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -167,7 +167,7 @@ provides-extras = ["fastapi"]
 [package.metadata.requires-dev]
 dev = [
     { name = "httpx2", specifier = ">=2,<3" },
-    { name = "mesh-python", extras = ["fastapi"] },
+    { name = "lange-mesh", extras = ["fastapi"] },
     { name = "pytest", specifier = ">=8.4.2,<9.0.0" },
     { name = "ruff", specifier = ">=0.17.6,<0.18" },
 ]

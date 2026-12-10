@@ -1,8 +1,10 @@
 [project]
-name = "mesh-python"
-version = "0.1.0"
+name = "lange-mesh"
+version = "0.0.1"
 description = "Python reference implementation of the Lange Labs Mesh protocol."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "psutil>=7,<8",
@@ -23,7 +25,7 @@ build-backend = "poetry.core.masonry.api"
 
 [dependency-groups]
 dev = [
-    "mesh-python[fastapi]",
+    "lange-mesh[fastapi]",
     "httpx2>=2,<3",
     "pytest>=8.4.2,<9.0.0",
     "ruff>=0.17.6,<0.18",

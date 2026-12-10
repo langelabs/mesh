@@ -1,5 +1,11 @@
 # Mesh Python reference implementation
 
+Install the Python distribution from PyPI. The import package is `mesh`.
+
+```sh
+pip install lange-mesh
+```
+
 The `mesh.connections` package provides two asyncio implementations of
 `BaseConnection`. Call `connect()` before transferring messages and
 `disconnect()` when finished. Use the connection methods on the same event
@@ -20,7 +26,7 @@ configured outbound endpoint without probing it.
 
 ## FastAPI
 
-Install `mesh-python[fastapi]` and include the router on your existing FastAPI
+Install `lange-mesh[fastapi]` and include the router on your existing FastAPI
 app. Pass the `MeshRouter` that owns the node's identity and registered tools.
 
 ```python

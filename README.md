@@ -4,10 +4,11 @@ Mesh is a high-level messaging standard for the agentic era. The Mesh protocol i
 
 ## Python
 
-Mesh is available for [Python](mesh/python/).
+Install the [Python implementation](mesh/python/) with `pip install lange-mesh`.
 
-```python
-```
+To publish a Python release, push a `python-vX.Y.Z` tag on the release commit.
+GitHub Actions uses the tag version to build and publish the wheel and source
+distribution to PyPI through Trusted Publishing.
 
 ## TypeScript
 
