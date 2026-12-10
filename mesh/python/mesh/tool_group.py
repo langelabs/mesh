@@ -1,10 +1,15 @@
 import inspect
+import json
 import uuid
 from collections.abc import Awaitable, Callable
 from types import NoneType
 from typing import Annotated, Any, TypeVar, get_args, get_origin, get_type_hints
 
-from .types import Can, CanParameter, NodeId
+from pydantic import TypeAdapter
+from pydantic.errors import PydanticInvalidForJsonSchema
+
+from ._tool_models import contains_model, parse_model_input
+from .types import BaseTypes, Can, CanParameter, NodeId
 
 _MeshCallable = Callable[..., Awaitable[object]]
 _MeshFunction = TypeVar("_MeshFunction", bound=_MeshCallable)
@@ -42,6 +47,8 @@ class MeshToolGroup:
         :param func: Async function or bound async method to advertise. Its
             docstring describes the capability. Type hints describe the inputs
             and return value, with optional descriptions from ``Annotated``.
+            Pydantic annotations also define validation and JSON serialization
+            for Mesh invocations.
         :raises TypeError: If the callable is not an async function or method.
         """
         if not inspect.iscoroutinefunction(func) or not (
@@ -51,10 +58,21 @@ class MeshToolGroup:
 
         capability_id = f"{func.__module__}.{func.__qualname__}"
         hints = get_type_hints(func, include_extras=True)
+        signature = inspect.signature(func)
+        model_inputs = {
+            name: TypeAdapter(hints[name])
+            for name in signature.parameters
+            if name in hints and contains_model(hints[name])
+        }
         return_type = hints.get("return", Any)
+        model_output = TypeAdapter(return_type) if contains_model(return_type) else None
         outputs = []
         if return_type is not NoneType:
-            outputs.append(self._describe_parameter("return", return_type))
+            outputs.append(
+                self._describe_parameter(
+                    "return", return_type, model_output, output=True
+                )
+            )
 
         capability = Can(
             node=self._id,
@@ -62,12 +80,50 @@ class MeshToolGroup:
             description=inspect.getdoc(func) or "",
             id=capability_id,
             input=[
-                self._describe_parameter(name, hints.get(name, Any))
-                for name in inspect.signature(func).parameters
+                self._describe_parameter(
+                    name, hints.get(name, Any), model_inputs.get(name)
+                )
+                for name in signature.parameters
             ],
             output=outputs,
         )
-        self._capabilities[capability_id] = (capability, func)
+        handler = func
+        if model_inputs or model_output is not None:
+
+            async def invoke(*inputs: BaseTypes) -> object:
+                """Call the tool with validated arguments and encode its model result.
+
+                :param inputs: Ordered arguments received from a Mesh peer.
+                :returns: The tool result, encoded as JSON for a model return type.
+                :raises InvalidModelInput: If an argument fails model validation.
+                """
+                bound = signature.bind(*inputs)
+                for name, adapter in model_inputs.items():
+                    if name not in bound.arguments:
+                        continue
+                    value = bound.arguments[name]
+                    if (
+                        signature.parameters[name].kind
+                        is inspect.Parameter.VAR_POSITIONAL
+                    ):
+                        bound.arguments[name] = tuple(
+                            parse_model_input(adapter, item) for item in value
+                        )
+                    else:
+                        bound.arguments[name] = parse_model_input(adapter, value)
+
+                result = await func(*bound.args, **bound.kwargs)
+                if model_output is None:
+                    return result
+                result = model_output.validate_python(result)
+                return (
+                    None
+                    if result is None
+                    else model_output.dump_json(result, by_alias=True).decode("utf-8")
+                )
+
+            handler = invoke
+        self._capabilities[capability_id] = (capability, handler)
 
     def meshed(self, func: _MeshFunction) -> _MeshFunction:
         """Decorate an async function to register it for discovery.
@@ -79,11 +135,19 @@ class MeshToolGroup:
         return func
 
     @staticmethod
-    def _describe_parameter(name: str, annotation: object) -> CanParameter:
-        """Describe an input or return value using a type name and optional text.
+    def _describe_parameter(
+        name: str,
+        annotation: object,
+        model: TypeAdapter[object] | None,
+        *,
+        output: bool = False,
+    ) -> CanParameter:
+        """Describe a parameter's type, optional description, and model encoding.
 
         :param name: The input name or ``return``.
         :param annotation: The resolved Python type annotation.
+        :param model: Adapter for a model annotation, if present.
+        :param output: Whether to describe the serialized return value.
         :returns: A parameter description suitable for capability discovery.
         """
         description = ""
@@ -91,8 +155,16 @@ class MeshToolGroup:
             annotation, *metadata = get_args(annotation)
             description = next((item for item in metadata if isinstance(item, str)), "")
 
-        return CanParameter(
-            name=name,
-            type=inspect.formatannotation(annotation),
-            description=description,
-        )
+        type_name = inspect.formatannotation(annotation)
+        descriptor: BaseTypes = type_name
+        if model is not None:
+            descriptor = {"name": type_name, "encoding": "json"}
+            try:
+                schema = model.json_schema(
+                    mode="serialization" if output else "validation"
+                )
+            except PydanticInvalidForJsonSchema:
+                pass
+            else:
+                descriptor["schema"] = json.dumps(schema)
+        return CanParameter(name=name, type=descriptor, description=description)

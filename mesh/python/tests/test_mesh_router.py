@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from datetime import date
 from typing import Annotated
 
 import pytest
+from pydantic import BaseModel, Field
 
 from mesh.messages import (
     MeshMsgCan,
@@ -19,6 +22,32 @@ from mesh.messages import (
 from mesh.router import MeshRouter
 from mesh.tool_group import MeshToolGroup
 from mesh.types import CanParameter, Friend, Greeting
+
+
+class Person(BaseModel):
+    """A person named in a greeting request."""
+
+    name: str
+
+
+class GreetingRequest(BaseModel):
+    """A request with a nested model and a scalar field."""
+
+    person: Person
+    excited: bool = False
+
+
+class GreetingResult(BaseModel):
+    """A greeting with a date and a serialized field alias."""
+
+    text: str
+    sent_on: date = Field(serialization_alias="sentOn")
+
+
+class InternalPerson(Person):
+    """A person with an internal field outside the tool's return type."""
+
+    private_note: str
 
 
 @pytest.fixture
@@ -186,6 +215,144 @@ def test_do_request_awaits_registered_tool(
     assert isinstance(payload, MeshMsgDoAck.Payload)
     assert payload.outputs == outputs
     assert reply.payload.error is None
+
+
+def test_meshed_round_trips_pydantic_models_through_a_tool_group() -> None:
+    """Validate nested model arguments and serialize a typed result for peers."""
+    group = MeshToolGroup()
+    peer, router = MeshRouter(), MeshRouter()
+
+    @group.meshed
+    async def greet(
+        request: Annotated[GreetingRequest, "Who to greet"],
+    ) -> GreetingResult:
+        """Return a greeting for the person in the request.
+
+        :param request: The person and greeting style.
+        :returns: The greeting and its date.
+        """
+        punctuation = "!" if request.excited else "."
+        return GreetingResult(
+            text=f"Hello {request.person.name}{punctuation}", sent_on=date(2026, 12, 10)
+        )
+
+    assert isinstance(
+        asyncio.run(greet(GreetingRequest(person=Person(name="Ada")))), GreetingResult
+    )
+    router.add_tool_group(group)
+    request = MeshMsgDo(
+        meta=peer_message_meta(peer, router),
+        payload=MeshMsgDo.Payload(
+            id=f"{greet.__module__}.{greet.__qualname__}",
+            input=['{"person":{"name":"Ada"},"excited":true}'],
+        ),
+    )
+
+    reply = asyncio.run(
+        router.hande_message(MeshMsgDo.model_validate_json(request.model_dump_json()))
+    )
+    assert isinstance(reply, MeshMsgDoAck)
+    assert reply.payload.error is None
+    (output,) = MeshMsgDoAck.model_validate_json(
+        reply.model_dump_json()
+    ).payload.outputs
+    assert isinstance(output, str)
+    assert json.loads(output) == {"text": "Hello Ada!", "sentOn": "2026-12-10"}
+
+
+def test_meshed_advertises_model_schemas_in_capability_discovery(
+    can_request: MeshMsgCan,
+) -> None:
+    """Advertise the JSON encoding and input and output schemas to clients.
+
+    :param can_request: Discovery request from the peer.
+    """
+    router = MeshRouter()
+
+    @router.meshed
+    async def greet(request: GreetingRequest) -> GreetingResult:
+        """Return a dated greeting.
+
+        :param request: The person and greeting style.
+        :returns: The greeting and its date.
+        """
+        return GreetingResult(text=request.person.name, sent_on=date(2026, 12, 10))
+
+    reply = asyncio.run(router._handle_can_request(can_request))
+    (capability,) = type(reply).model_validate_json(reply.model_dump_json()).payload.can
+    input_type, output_type = capability.input[0].type, capability.output[0].type
+    assert isinstance(input_type, dict) and isinstance(output_type, dict)
+    assert input_type["encoding"] == output_type["encoding"] == "json"
+    assert input_type["name"].endswith("GreetingRequest")
+    assert output_type["name"].endswith("GreetingResult")
+    assert json.loads(input_type["schema"]) == GreetingRequest.model_json_schema(
+        mode="validation"
+    )
+    assert json.loads(output_type["schema"]) == GreetingResult.model_json_schema(
+        mode="serialization"
+    )
+
+
+def test_meshed_serializes_optional_model_collections_using_the_declared_type() -> None:
+    """Restrict serialized model fields to the declared return type."""
+    peer, router = MeshRouter(), MeshRouter()
+
+    @router.meshed
+    async def list_people() -> list[Person] | None:
+        """Return the people visible to the caller.
+
+        :returns: The list of people.
+        """
+        return [InternalPerson(name="Ada", private_note="internal")]
+
+    request = MeshMsgDo(
+        meta=peer_message_meta(peer, router),
+        payload=MeshMsgDo.Payload(
+            id=f"{list_people.__module__}.{list_people.__qualname__}", input=[]
+        ),
+    )
+    reply = asyncio.run(router.hande_message(request))
+    assert isinstance(reply, MeshMsgDoAck)
+    assert reply.payload.error is None
+    (output,) = reply.payload.outputs
+    assert isinstance(output, str)
+    assert json.loads(output) == [{"name": "Ada"}]
+
+
+@pytest.mark.parametrize("value", [{"name": "Ada"}, "private invalid input"])
+def test_meshed_validates_model_inputs(value: dict[str, str] | str) -> None:
+    """Accept flat objects and report invalid inputs without exposing their details.
+
+    :param value: Wire argument sent by the peer.
+    """
+    peer, router = MeshRouter(), MeshRouter()
+    seen: list[Person] = []
+
+    @router.meshed
+    async def record(person: Person) -> None:
+        """Record the validated person.
+
+        :param person: The person to record.
+        """
+        seen.append(person)
+
+    request = MeshMsgDo(
+        meta=peer_message_meta(peer, router),
+        payload=MeshMsgDo.Payload(
+            id=f"{record.__module__}.{record.__qualname__}", input=[value]
+        ),
+    )
+    reply = asyncio.run(router.hande_message(request))
+    assert isinstance(reply, MeshMsgDoAck)
+    assert reply.payload.outputs == []
+    if isinstance(value, dict):
+        assert reply.payload.error is None
+        assert seen == [Person(name="Ada")]
+    else:
+        assert reply.payload.error is not None
+        assert reply.payload.error.code == 400
+        assert value not in reply.payload.error.message
+        assert seen == []
 
 
 def test_do_request_reports_unknown_capability_in_payload() -> None:

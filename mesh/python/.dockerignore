@@ -1,0 +1,8 @@
+**
+!README.md
+!pyproject.toml
+!uv.lock
+!container_app.py
+!mesh/
+!mesh/**
+**/__pycache__/

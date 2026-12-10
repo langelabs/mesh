@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import math
-from ipaddress import IPv4Address, IPv4Interface, IPv4Network
-from socket import AF_INET
+from ipaddress import IPv4Network
+from urllib.parse import urlsplit
 
-import psutil
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed, WebSocketException
@@ -16,6 +15,7 @@ from websockets.protocol import State
 from ..messages import MeshMsgHello, MeshMsgHelloAck, MeshMsgMeta
 from ..types import Greeting
 from .__base import MAX_MESSAGE_BYTES, MESH_BASE_PORT, BaseConnection
+from ._lan import lan_addresses
 
 _DISCOVERY_CONCURRENCY = 32
 
@@ -34,7 +34,7 @@ class WebSocketConnection(BaseConnection):
         super().__init__(response_timeout=response_timeout)
         self._endpoint = endpoint
         self._socket: ClientConnection | ServerConnection | None = None
-        self._lan_address: IPv4Address | None = None
+        self._direct_dial = False
         self._peer_greeting: Greeting | None = None
 
     @property
@@ -44,7 +44,44 @@ class WebSocketConnection(BaseConnection):
 
     @property
     def peer_greeting(self) -> Greeting | None:
-        """Return the identity announced by the peer during LAN discovery."""
+        """Return the identity announced by the peer during discovery."""
+        return self._peer_greeting
+
+    async def connect_peer(self, greeting: Greeting, *, timeout: float = 1) -> Greeting:
+        """Open an outbound URL and learn the node's identity with hello.
+
+        :param greeting: Identity of the local node.
+        :param timeout: Time budget for the upgrade and hello exchange.
+        :returns: The peer's greeting on the open connection.
+        :raises ValueError: If the URL, local identity, or acknowledgement is invalid.
+        """
+        if not isinstance(self._endpoint, str) or not greeting.node_id.strip():
+            raise ValueError("Peer discovery requires an outbound URL and local node ID")
+        self._direct_dial = True
+        hello = MeshMsgHello(
+            meta=MeshMsgMeta(
+                version=greeting.version, node_from=greeting.node_id,
+                node_to="", hops=[greeting.node_id],
+            ),
+            payload=MeshMsgHello.Payload(greeting=greeting),
+        )
+        try:
+            async with asyncio.timeout(timeout):
+                await self.connect()
+                reply = await self.send(hello)
+            if (
+                not isinstance(reply, MeshMsgHelloAck)
+                or reply.payload.error is not None
+                or not reply.payload.greeting.node_id.strip()
+                or reply.payload.greeting.node_id != reply.meta.node_from
+                or reply.payload.greeting.node_id == greeting.node_id
+                or reply.payload.greeting.version != reply.meta.version
+            ):
+                raise ValueError("Invalid Mesh hello acknowledgement")
+        except BaseException:
+            await self.disconnect()
+            raise
+        self._peer_greeting = reply.payload.greeting
         return self._peer_greeting
 
     async def discover(
@@ -80,41 +117,7 @@ class WebSocketConnection(BaseConnection):
         if not math.isfinite(probe_timeout) or probe_timeout <= 0:
             raise ValueError("probe_timeout must be positive and finite")
 
-        requested = IPv4Network(network) if network is not None else None
-        interface_stats = psutil.net_if_stats()
-        interfaces = {
-            IPv4Interface(f"{address.address}/{address.netmask}")
-            for name, addresses in psutil.net_if_addrs().items()
-            if name in interface_stats and interface_stats[name].isup
-            for address in addresses
-            if address.family == AF_INET and address.netmask and not address.ptp
-        }
-        if requested is not None:
-            if not any(requested.subnet_of(interface.network) for interface in interfaces):
-                raise ValueError("network must be on an active local IPv4 interface")
-            subnets = {requested}
-            excluded: set[IPv4Address] = set()
-        else:
-            subnets = {
-                interface.network for interface in interfaces if not interface.ip.is_loopback
-            }
-            excluded = {interface.ip for interface in interfaces}
-
-        addresses = (
-            address
-            for subnet in sorted(subnets)
-            for address in subnet.hosts()
-            if address not in excluded
-        )
-        hello = MeshMsgHello(
-            meta=MeshMsgMeta(
-                version=greeting.version,
-                node_from=greeting.node_id,
-                node_to="",
-                hops=[greeting.node_id],
-            ),
-            payload=MeshMsgHello.Payload(greeting=greeting),
-        )
+        addresses = lan_addresses(network)
         peers: dict[str, WebSocketConnection] = {}
 
         async def probe_addresses() -> None:
@@ -123,28 +126,14 @@ class WebSocketConnection(BaseConnection):
                 connection = WebSocketConnection(
                     f"ws://{address}:{port}{path}", response_timeout=self._response_timeout
                 )
-                connection._lan_address = address
-                keep_connection = False
                 try:
-                    async with asyncio.timeout(probe_timeout):
-                        await connection.connect()
-                        reply = await connection.send(hello)
-                    if isinstance(reply, MeshMsgHelloAck) and reply.payload.error is None:
-                        peer = reply.payload.greeting
-                        if (
-                            peer.node_id
-                            and peer.node_id == reply.meta.node_from
-                            and peer.node_id != greeting.node_id
-                            and peer.node_id not in peers
-                        ):
-                            connection._peer_greeting = peer
-                            peers[peer.node_id] = connection
-                            keep_connection = True
+                    peer = await connection.connect_peer(greeting, timeout=probe_timeout)
                 except (OSError, ValueError, WebSocketException):
                     continue
-                finally:
-                    if not keep_connection:
-                        await connection.disconnect()
+                if peer.node_id in peers:
+                    await connection.disconnect()
+                else:
+                    peers[peer.node_id] = connection
 
         try:
             async with asyncio.TaskGroup() as tasks:
@@ -158,13 +147,13 @@ class WebSocketConnection(BaseConnection):
     async def _open(self) -> None:
         """Dial the configured URL or take ownership of the accepted socket."""
         if isinstance(self._endpoint, str):
-            if self._lan_address is None:
+            if not self._direct_dial:
                 self._socket = await connect(self._endpoint, max_size=MAX_MESSAGE_BYTES)
             else:
                 # An explicit TCP host also prevents cross-origin redirects.
                 self._socket = await connect(
                     self._endpoint, max_size=MAX_MESSAGE_BYTES, proxy=None,
-                    host=str(self._lan_address), close_timeout=1,
+                    host=urlsplit(self._endpoint).hostname, close_timeout=1,
                 )
         elif self._endpoint is None:
             raise ValueError("A WebSocket endpoint is required to connect")

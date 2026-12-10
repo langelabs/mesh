@@ -21,6 +21,8 @@ from ..messages import (
     MeshMsgHello,
     MeshMsgHelloAck,
 )
+from ..messages._routing import ROUTING_ERROR_CODES, message_path
+from ..types import NodeId
 
 # Sum of ASCII values in "THIS-IS-A-LANGE-LABS-MESH-NODE".
 MESH_BASE_PORT = 2047
@@ -46,11 +48,11 @@ _MESSAGE_ADAPTER = TypeAdapter(
 class HandlerProtocol(Protocol):
     """Handle messages received by a mesh node."""
 
-    async def hande_message(self, msg: MeshMsg) -> MeshMsg | MeshMsg.Payload:
+    async def hande_message(self, msg: MeshMsg) -> MeshMsg | MeshMsg.Payload | None:
         """Process an incoming mesh message.
 
         :param msg: Message to handle.
-        :returns: Reply message or acknowledgement payload.
+        :returns: Reply message, acknowledgement payload, or None if ignored.
         """
         ...
 
@@ -72,7 +74,7 @@ class BaseConnection(ABC):
         self._write_lock = asyncio.Lock()
         self._reader: asyncio.Task[None] | None = None
         self._incoming: asyncio.Queue[MeshMsg | Exception] | None = None
-        self._pending: tuple[MeshMsg, asyncio.Future[MeshMsg]] | None = None
+        self._pending: tuple[MeshMsg, NodeId | None, asyncio.Future[MeshMsg]] | None = None
 
     async def connect(self) -> Self:
         """Open the transport and start its reader on the current event loop.
@@ -80,7 +82,7 @@ class BaseConnection(ABC):
         :returns: The connected instance.
         """
         async with self._lifecycle_lock:
-            if self._reader is not None and not self._reader.done():
+            if self.is_connected:
                 return self
 
             async with self._write_lock:
@@ -94,6 +96,16 @@ class BaseConnection(ABC):
                     partial(self._reader_finished, self._incoming)
                 )
         return self
+
+    @property
+    def is_connected(self) -> bool:
+        """Return whether the current transport reader is active."""
+        return self._reader is not None and not self._reader.done()
+
+    async def wait_closed(self) -> None:
+        """Wait for the current transport reader without cancelling it."""
+        if self._reader is not None:
+            await asyncio.wait((self._reader,))
 
     async def disconnect(self) -> None:
         """Close the transport and wake callers waiting for a message."""
@@ -156,12 +168,14 @@ class BaseConnection(ABC):
         await self._disconnect(reader)
         raise ConnectionError("Mesh transport write failed") from failure
 
-    async def send(self, msg: MeshMsg) -> MeshMsg:
+    async def send(self, msg: MeshMsg, *, via: NodeId | None = None) -> MeshMsg:
         """Send a request and wait for its matching acknowledgement.
 
         :param msg: Mesh request to transmit.
-        :returns: The acknowledgement with reversed sender and recipient. An
-            unaddressed hello can be acknowledged by an unknown sender.
+        :param via: ID of the directly connected peer when using it as a relay.
+        :returns: The acknowledgement with reversed sender and recipient, or a
+            routing error returned through the specified peer. An unaddressed
+            hello can be acknowledged by an unknown sender.
         :raises ValueError: If an acknowledgement is passed as a request.
         :raises TimeoutError: If the peer does not acknowledge the request in time.
         """
@@ -173,7 +187,7 @@ class BaseConnection(ABC):
             if reader is None or reader is not self._reader or reader.done():
                 raise ConnectionError("Mesh transport is not connected")
             reply = asyncio.get_running_loop().create_future()
-            self._pending = (msg, reply)
+            self._pending = (msg, via, reply)
             try:
                 await self.send_faf(msg)
                 return await asyncio.wait_for(reply, self._response_timeout)
@@ -198,18 +212,27 @@ class BaseConnection(ABC):
         while True:
             msg = _MESSAGE_ADAPTER.validate_json(await self._read_frame())
             if self._pending is not None:
-                request, reply = self._pending
+                request, via, reply = self._pending
                 if (
                     not reply.done()
                     and msg.msg == f"-{request.msg}"
-                    and (
-                        msg.meta.node_from == request.meta.node_to
-                        or (isinstance(request, MeshMsgHello) and request.meta.node_to == "")
-                    )
                     and msg.meta.node_to == request.meta.node_from
                 ):
-                    reply.set_result(msg)
-                    continue
+                    error = msg.payload.error
+                    path = message_path(msg.meta) if via is not None and error is not None else None
+                    if (
+                        msg.meta.node_from == request.meta.node_to
+                        or (isinstance(request, MeshMsgHello) and request.meta.node_to == "")
+                        or (
+                            not isinstance(request, MeshMsgHello)
+                            and path is not None
+                            and path[-1] == via
+                            and error is not None
+                            and error.code in ROUTING_ERROR_CODES
+                        )
+                    ):
+                        reply.set_result(msg)
+                        continue
 
             if incoming.qsize() >= _MAX_UNSOLICITED_MESSAGES:
                 raise ConnectionError("Mesh receive queue is full")
@@ -228,7 +251,7 @@ class BaseConnection(ABC):
         failure.__cause__ = error
         incoming.put_nowait(failure)
         if reader is self._reader and self._pending is not None:
-            _, reply = self._pending
+            _, _, reply = self._pending
             if not reply.done():
                 reply.set_exception(failure)
 
